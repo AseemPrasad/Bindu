@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID
 
 from bindu.common.models import (
     AgentManifest,
@@ -32,8 +32,10 @@ from bindu.utils.config_loader import (
     create_storage_config_from_env,
     create_scheduler_config_from_env,
     create_sentry_config_from_env,
+    create_vault_config_from_env,
     load_config_from_env,
     update_auth_settings,
+    update_vault_settings,
 )
 from bindu.utils.display import prepare_server_display
 from bindu.utils.logging import get_logger
@@ -83,11 +85,18 @@ def _create_deployment_config(
     if not deploy_dict:
         return None
 
-    if "url" not in deploy_dict or "expose" not in deploy_dict:
-        logger.warning(
-            "Deployment config missing required fields (url, expose), using defaults"
-        )
-        return None
+    missing = []
+    
+    if "url" not in deploy_dict:
+        missing.append("deployment.url")
+        
+    if "expose" not in deploy_dict:
+        missing.append("deployment.expose")    
+        
+    if missing:
+        raise ValueError(
+            f"Missing required config field(s): {', '.join(missing)}"
+        )    
 
     return DeploymentConfig(
         url=deploy_dict["url"],
@@ -160,6 +169,12 @@ def bindufy(
 
         manifest = bindufy(agent, config, my_handler)
     """
+    if not isinstance(config, dict):
+        raise TypeError("config must be a dictionary")
+
+    if not callable(handler):
+        raise TypeError("handler must be callable")
+
     # Load capability-specific configs from environment variables (webhooks, negotiation)
     config = load_config_from_env(config)
 
@@ -176,14 +191,35 @@ def bindufy(
         raise ValueError("'author' is required in config and cannot be empty.")
 
     # Generate agent_id if not provided
-    agent_id = validated_config.get("id", uuid4().hex)
+    # Use deterministic ID based on author + agent_name to ensure same DID across restarts
+    if "id" not in validated_config:
+        import hashlib
+
+        author = validated_config.get("author", "")
+        agent_name = validated_config.get("name", "")
+
+        # Create deterministic ID from author + agent_name
+        deterministic_string = f"{author}:{agent_name}"
+        agent_id_hex = hashlib.sha256(deterministic_string.encode()).hexdigest()[:32]
+        # Convert to UUID for type compatibility
+        agent_id = UUID(agent_id_hex)
+        logger.info(f"Generated deterministic agent_id from author+name: {agent_id}")
+    else:
+        # Convert string ID to UUID if needed
+        id_value = validated_config["id"]
+        agent_id = UUID(id_value) if isinstance(id_value, str) else id_value
 
     # Create config objects directly from environment and validated config
     deployment_config = _create_deployment_config(validated_config)
     storage_config = create_storage_config_from_env(validated_config)
     scheduler_config = create_scheduler_config_from_env(validated_config)
     sentry_config = create_sentry_config_from_env(validated_config)
+    vault_config = create_vault_config_from_env(validated_config)
     auth_config = create_auth_config_from_env(validated_config)
+
+    # Update vault settings before DID initialization (needed for key restoration)
+    if vault_config:
+        update_vault_settings(vault_config)
 
     # Create tunnel config only if launch parameter is True
     tunnel_config = None
@@ -250,25 +286,60 @@ def bindufy(
     x402_extension = None
 
     if execution_cost:
-        # Create X402 extension with payment configuration
-        amount = execution_cost.get("amount")
-        token = execution_cost.get("token", "USDC")
-        network = execution_cost.get("network", "base-sepolia")
-        pay_to_address = execution_cost.get("pay_to_address")
+        # Normalize execution_cost into a list of cost entries so that we can
+        # support multiple payment options, e.g.
+        #   0.1 USDC on Base OR 0.0001 ETH on Mainnet
+        if isinstance(execution_cost, dict):
+            cost_entries = [execution_cost]
+        elif isinstance(execution_cost, list):
+            if not execution_cost:
+                raise ValueError("execution_cost list cannot be empty when configured")
+            cost_entries = execution_cost
+        else:
+            raise ValueError("execution_cost must be either a dict or a list of dicts")
 
-        if not amount:
-            raise ValueError(
-                "execution_cost.amount is required when execution_cost is configured"
+        normalized_costs: list[dict[str, Any]] = []
+
+        for idx, cost in enumerate(cost_entries):
+            if not isinstance(cost, dict):
+                raise ValueError(
+                    "Each entry in execution_cost list must be a dictionary"
+                )
+
+            amount = cost.get("amount")
+            token = cost.get("token", "USDC")
+            network = cost.get("network", "base-sepolia")
+            pay_to_address = cost.get("pay_to_address")
+
+            if not amount:
+                raise ValueError(
+                    "execution_cost.amount is required when execution_cost is configured"
+                )
+
+            logger.info(
+                f"Execution cost option {idx + 1}: {amount} {token} on {network}"
             )
 
-        logger.info(f"Execution cost configured: {amount} {token} on {network}")
+            normalized_costs.append(
+                {
+                    "amount": amount,
+                    "token": token,
+                    "network": network,
+                    "pay_to_address": pay_to_address,
+                }
+            )
 
+        # Create X402 extension with payment configuration (supports multiple options)
+        # For backward compatibility, primary amount/token/network/pay_to_address
+        # are derived from the first option.
+        primary = normalized_costs[0]
         x402_extension = X402AgentExtension(
-            amount=amount,
-            token=token,
-            network=network,
+            amount=primary["amount"],
+            token=primary.get("token", "USDC"),
+            network=primary.get("network", "base-sepolia"),
+            pay_to_address=primary.get("pay_to_address") or "",
             required=True,  # Payment is required for paid agents
-            pay_to_address=pay_to_address,
+            payment_options=normalized_costs,
         )
 
         logger.info(f"X402 extension created: {x402_extension}")
@@ -433,7 +504,7 @@ def bindufy(
         prepare_server_display(
             host=host,
             port=port,
-            agent_id=agent_id,
+            agent_id=str(agent_id),
             agent_did=did_extension.did,
             client_id=credentials.client_id if credentials else None,
             client_secret=credentials.client_secret if credentials else None,
